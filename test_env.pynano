@@ -1,0 +1,7 @@
+from dotenv import load_dotenv
+import os
+
+load_dotenv()
+print("TELEGRAM_TOKEN:", os.getenv("TELEGRAM_TOKEN"))
+print("YC_FOLDER_ID:", os.getenv("YC_FOLDER_ID"))
+print("YC_API_KEY:", os.getenv("YC_API_KEY"))

@@ -1,0 +1,341 @@
+"""
+Модуль парсинга данных с сайта расписания ИРНИТУ.
+С проверкой наличия расписания.
+"""
+
+import requests
+from bs4 import BeautifulSoup
+from typing import List, Dict
+import re
+from datetime import datetime
+import time
+import random
+
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from webdriver_manager.chrome import ChromeDriverManager
+
+from config import config
+from modules.database import db_manager
+
+
+class ScheduleParser:
+    """Парсер расписания для сайта ИРНИТУ с Selenium."""
+    
+    def __init__(self, base_url: str = None):
+        self.base_url = base_url or config.SCHEDULE_URL
+        self.session = requests.Session()
+        self.driver = None
+        self.groups_with_schedule = []  # Список групп, у которых есть расписание
+        self.groups_without_schedule = []  # Список групп без расписания
+        
+        self.session.headers.update({
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        })
+    
+    def _get_driver(self):
+        """Создает экземпляр Chrome драйвера."""
+        if self.driver is None:
+            options = Options()
+            options.add_argument('--headless=new')
+            options.add_argument('--no-sandbox')
+            options.add_argument('--disable-dev-shm-usage')
+            options.add_argument('--disable-gpu')
+            options.add_argument('--window-size=1920,1080')
+            
+            service = Service(ChromeDriverManager().install())
+            self.driver = webdriver.Chrome(service=service, options=options)
+        return self.driver
+    
+    def fetch_page_with_selenium(self, url: str) -> str:
+        """Загружает страницу с помощью Selenium."""
+        try:
+            driver = self._get_driver()
+            driver.get(url)
+            time.sleep(5)
+            return driver.page_source
+        except Exception as e:
+            print(f"  ❌ Ошибка Selenium: {e}")
+            return ""
+    
+    def fetch_page(self, url: str) -> str:
+        """Загружает страницу (обычный запрос)."""
+        try:
+            response = self.session.get(url, timeout=30)
+            response.raise_for_status()
+            response.encoding = 'utf-8'
+            return response.text
+        except requests.RequestException as e:
+            print(f"  ❌ Ошибка загрузки {url}: {e}")
+            return ""
+    
+    def get_institutes(self) -> List[Dict[str, str]]:
+        html = self.fetch_page(self.base_url)
+        if not html:
+            return []
+        
+        soup = BeautifulSoup(html, 'lxml')
+        institutes = []
+        
+        for link in soup.find_all('a', href=True):
+            href = link.get('href', '')
+            text = link.text.strip()
+            if '/raspisanie/podrazdelenie/' in href and text and len(text) > 3:
+                if not any(word in text.lower() for word in ['поиск', 'памятка', 'корпус', 'спо']):
+                    full_url = f"https://www.istu.edu{href}" if not href.startswith('http') else href
+                    institutes.append({'name': text, 'url': full_url})
+        
+        print(f"Найдено институтов: {len(institutes)}")
+        return institutes
+    
+    def get_groups_for_institute(self, institute_url: str) -> List[Dict[str, str]]:
+        html = self.fetch_page(institute_url)
+        if not html:
+            return []
+        
+        soup = BeautifulSoup(html, 'lxml')
+        groups = []
+        
+        for link in soup.find_all('a', href=True):
+            href = link.get('href', '')
+            text = link.text.strip()
+            if '/raspisanie/grup/' in href and text:
+                match = re.search(r'/grup/(\d+)/?', href)
+                if match:
+                    group_id = match.group(1)
+                    groups.append({
+                        'name': text,
+                        'id': group_id,
+                        'url': f"https://www.istu.edu/raspisanie/grup/{group_id}/"
+                    })
+        
+        print(f"  Найдено групп: {len(groups)}")
+        return groups
+    
+    def parse_schedule_for_group(self, group: Dict[str, str]) -> List[Dict]:
+        """Парсит расписание для группы. Возвращает список записей."""
+        items = []
+        group_url = group['url']
+        group_name = group['name']
+        
+        # Используем Selenium для загрузки страницы
+        html = self.fetch_page_with_selenium(group_url)
+        if not html:
+            print(f"  ❌ Не удалось загрузить страницу для {group_name}")
+            return items
+        
+        soup = BeautifulSoup(html, 'lxml')
+        
+        # Проверяем наличие занятий
+        if 'Не обнаружено занятий' in html:
+            print(f"  ⚠️ Нет занятий для {group_name}")
+            self.groups_without_schedule.append(group_name)
+            return items
+        
+        # Ищем таблицу
+        schedule_table = soup.find('table')
+        if not schedule_table:
+            print(f"  ❌ Не найдена таблица для {group_name}")
+            self.groups_without_schedule.append(group_name)
+            return items
+        
+        # Если таблица есть, парсим расписание
+        rows = schedule_table.select('tr')
+        if len(rows) < 2:
+            print(f"  ⚠️ Таблица пуста для {group_name}")
+            self.groups_without_schedule.append(group_name)
+            return items
+        
+        # Если все проверки пройдены, добавляем группу в список с расписанием
+        self.groups_with_schedule.append(group_name)
+        
+        # Парсим заголовки дней
+        headers = rows[0].select('th') if rows else []
+        day_map = {}
+        for i, header in enumerate(headers):
+            day_text = header.text.strip().lower()
+            day_num = self._day_to_number(day_text)
+            if day_num is not None:
+                day_map[i] = day_num
+        
+        if not day_map:
+            first_row = rows[0] if rows else None
+            if first_row:
+                cells = first_row.select('td')
+                for i, cell in enumerate(cells):
+                    day_text = cell.text.strip().lower()
+                    day_num = self._day_to_number(day_text)
+                    if day_num is not None:
+                        day_map[i] = day_num
+        
+        # Парсим пары
+        for row in rows[1:]:
+            cols = row.select('td')
+            if len(cols) < 2:
+                continue
+            
+            try:
+                time_text = cols[0].text.strip()
+                lesson_number = self._extract_lesson_number(time_text)
+                if lesson_number is None:
+                    continue
+                
+                for col_idx, col in enumerate(cols[1:], 1):
+                    day_of_week = day_map.get(col_idx)
+                    if day_of_week is None:
+                        continue
+                    
+                    cell_text = col.text.strip()
+                    if not cell_text or cell_text == '-' or cell_text == '—':
+                        continue
+                    
+                    lines = [line.strip() for line in cell_text.split('\n') if line.strip()]
+                    subject = lines[0] if lines else "Неизвестно"
+                    teacher = ""
+                    classroom = ""
+                    
+                    for line in lines:
+                        if re.search(r'[А-Я]\.\s*[А-Я]\.', line):
+                            teacher = line
+                            break
+                    
+                    for line in lines:
+                        if re.search(r'\d{3,4}', line) and not classroom:
+                            classroom = line
+                    
+                    items.append({
+                        "group_name": group_name,
+                        "day_of_week": day_of_week,
+                        "lesson_number": lesson_number,
+                        "subject": subject,
+                        "teacher": teacher,
+                        "classroom": classroom,
+                        "lesson_type": "",
+                        "week_type": None
+                    })
+                
+            except Exception as e:
+                print(f"  ⚠️ Ошибка: {e}")
+                continue
+        
+        return items
+    
+    def _extract_lesson_number(self, time_text: str) -> int:
+        time_match = re.search(r'(\d{2}:\d{2})', time_text)
+        if time_match:
+            time_str = time_match.group(1)
+            time_map = {
+                "08:00": 1, "08:30": 1,
+                "09:45": 2, "10:15": 2,
+                "11:30": 3, "12:00": 3,
+                "13:00": 4, "13:30": 4,
+                "14:45": 5, "15:15": 5,
+                "16:30": 6, "17:00": 6,
+                "18:15": 7, "18:45": 7
+            }
+            return time_map.get(time_str, None)
+        return None
+    
+    def _day_to_number(self, day_text: str) -> int:
+        day_map = {
+            "понедельник": 0, "пн": 0,
+            "вторник": 1, "вт": 1,
+            "среда": 2, "ср": 2,
+            "четверг": 3, "чт": 3,
+            "пятница": 4, "пт": 4,
+            "суббота": 5, "сб": 5,
+            "воскресенье": 6, "вс": 6
+        }
+        return day_map.get(day_text.lower(), None)
+    
+    def close_driver(self):
+        if self.driver:
+            self.driver.quit()
+            self.driver = None
+    
+    def full_update(self) -> Dict[str, int]:
+        result = {
+            "groups_found": 0,
+            "groups_with_schedule": 0,
+            "groups_without_schedule": 0,
+            "items_parsed": 0,
+            "items_saved": 0,
+            "errors": 0,
+            "institutes_processed": 0
+        }
+        
+        print("=" * 60)
+        print("Начинаем парсинг расписания ИРНИТУ")
+        print("=" * 60)
+        
+        try:
+            institutes = self.get_institutes()
+            if not institutes:
+                print("❌ Не найдено ни одного института!")
+                return result
+            
+            all_items = []
+            
+            for i, institute in enumerate(institutes, 1):
+                print(f"\n📚 [{i}/{len(institutes)}] {institute['name']}")
+                groups = self.get_groups_for_institute(institute['url'])
+                
+                if not groups:
+                    continue
+                
+                result["groups_found"] += len(groups)
+                result["institutes_processed"] += 1
+                
+                for j, group in enumerate(groups, 1):
+                    print(f"  [{j}/{len(groups)}] {group['name']}")
+                    items = self.parse_schedule_for_group(group)
+                    if items:
+                        all_items.extend(items)
+                        result["items_parsed"] += len(items)
+                        print(f"    ✅ {len(items)} записей")
+                    else:
+                        print(f"    ⚠️ Нет данных")
+                        result["errors"] += 1
+                    
+                    time.sleep(random.uniform(2, 5))
+            
+            # Сохраняем только те группы, у которых есть расписание
+            if all_items:
+                db_manager.clear_schedule()
+                saved = db_manager.save_schedule_items(all_items)
+                result["items_saved"] = saved
+                result["groups_with_schedule"] = len(self.groups_with_schedule)
+                result["groups_without_schedule"] = len(self.groups_without_schedule)
+                print(f"\n✅ Сохранено записей: {saved}")
+                print(f"✅ Групп с расписанием: {len(self.groups_with_schedule)}")
+                print(f"⚠️ Групп без расписания: {len(self.groups_without_schedule)}")
+            else:
+                print("⚠️ Нет данных для сохранения!")
+            
+        finally:
+            self.close_driver()
+        
+        print("=" * 60)
+        print(f"📊 ИТОГО:")
+        print(f"  Институтов обработано: {result['institutes_processed']}")
+        print(f"  Групп найдено: {result['groups_found']}")
+        print(f"  Групп с расписанием: {result['groups_with_schedule']}")
+        print(f"  Групп без расписания: {result['groups_without_schedule']}")
+        print(f"  Записей расписания: {result['items_parsed']}")
+        print(f"  Сохранено в БД: {result['items_saved']}")
+        print("=" * 60)
+        
+        return result
+
+
+def update_schedule_and_assistant():
+    print(f"\n🔄 Обновление расписания: {datetime.now()}")
+    parser = ScheduleParser()
+    result = parser.full_update()
+    from modules.yandex_assistant import update_knowledge_base
+    update_knowledge_base()
+    return result
